@@ -109,6 +109,8 @@ struct ContentView: View {
             )
         case .patches:
             PatchProjectsView()
+        case .wardrobeMod:
+            WardrobeModView()
         case .messages:
             MessagesView()
         case .config:
