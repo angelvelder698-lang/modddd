@@ -37,6 +37,86 @@ struct WardrobeModView: View {
     }
 }
 
+/// Sirve los archivos del bundle WardrobeModWeb por un esquema custom.
+/// Esto evita las restricciones de file:// en WKWebView (módulos ES, fetch, workers).
+private final class WardrobeSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let root: URL
+
+    init(root: URL) {
+        self.root = root.standardizedFileURL
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url else { return }
+
+        let rawPath = url.path.removingPercentEncoding ?? url.path
+        let relative = rawPath.hasPrefix("/") ? String(rawPath.dropFirst()) : rawPath
+        let resolved = relative.isEmpty ? "index.html" : relative
+        let fileURL = root.appendingPathComponent(resolved).standardizedFileURL
+
+        // Evita salir del directorio raíz.
+        guard fileURL.path.hasPrefix(root.path) else {
+            respondNotFound(urlSchemeTask, url: url)
+            return
+        }
+
+        do {
+            let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+            let mime = Self.mimeType(for: fileURL.pathExtension)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": mime,
+                    "Content-Length": String(data.count),
+                    "Access-Control-Allow-Origin": "*",
+                    "Cache-Control": "no-cache"
+                ]
+            )!
+            urlSchemeTask.didReceive(response)
+            urlSchemeTask.didReceive(data)
+            urlSchemeTask.didFinish()
+        } catch {
+            respondNotFound(urlSchemeTask, url: url)
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+
+    private func respondNotFound(_ task: WKURLSchemeTask, url: URL) {
+        let body = Data("Not found".utf8)
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 404,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/plain; charset=utf-8", "Content-Length": String(body.count)]
+        )!
+        task.didReceive(response)
+        task.didReceive(body)
+        task.didFinish()
+    }
+
+    private static func mimeType(for ext: String) -> String {
+        switch ext.lowercased() {
+        case "html": return "text/html; charset=utf-8"
+        case "js", "mjs": return "text/javascript; charset=utf-8"
+        case "css": return "text/css; charset=utf-8"
+        case "json": return "application/json; charset=utf-8"
+        case "svg": return "image/svg+xml"
+        case "webp": return "image/webp"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "gz": return "application/gzip"
+        case "bin": return "application/octet-stream"
+        case "wasm": return "application/wasm"
+        case "txt": return "text/plain; charset=utf-8"
+        default: return "application/octet-stream"
+        }
+    }
+}
+
 @MainActor
 private final class WardrobeModWebModel: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     let webView: WKWebView
@@ -45,8 +125,7 @@ private final class WardrobeModWebModel: NSObject, ObservableObject, WKScriptMes
     override init() {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
-        config.setValue(true, forKey: "allowUniversalAccessFromFileURLs")
+
         let controller = WKUserContentController()
         let script = WKUserScript(
             source: "window.__WARDROBE_APP_MODE__ = true;",
@@ -55,6 +134,11 @@ private final class WardrobeModWebModel: NSObject, ObservableObject, WKScriptMes
         )
         controller.addUserScript(script)
         config.userContentController = controller
+
+        if let root = Bundle.main.url(forResource: "WardrobeModWeb", withExtension: nil) {
+            config.setURLSchemeHandler(WardrobeSchemeHandler(root: root), forURLScheme: "wardrobe-app")
+        }
+
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = UIColor.systemBackground
@@ -67,15 +151,22 @@ private final class WardrobeModWebModel: NSObject, ObservableObject, WKScriptMes
     }
 
     func load() {
+        // Carga por esquema custom para evitar restricciones CORS/file:// con módulos ES, fetch y workers.
+        if Bundle.main.url(forResource: "WardrobeModWeb", withExtension: nil) != nil,
+           let url = URL(string: "wardrobe-app://local/index.html") {
+            webView.load(URLRequest(url: url))
+            return
+        }
+
+        // Fallback (no esperado): carga directa por file URL.
         guard let url = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "WardrobeModWeb") else {
             return
         }
-        let dir = url.deletingLastPathComponent()
-        webView.loadFileURL(url, allowingReadAccessTo: dir)
+        webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
     }
 
     func refreshAppliedState(version: String? = nil) {
-        let v = version ?? pendingApplyVersion ?? "ios-normal"
+        _ = version
         let receipt = DevicePatchService.latestReceipt(projectID: WardrobeModTarget.projectID)
         // Consider applied if there is any receipt for this project (single-mod tab).
         let applied = receipt != nil
